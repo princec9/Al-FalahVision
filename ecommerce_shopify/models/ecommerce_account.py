@@ -362,10 +362,12 @@ class ECommerceAccount(models.Model):
             endpoint='orders',
             params={'updated_at_min': updated_at_min_date},
         )
+        # The pagination helper returns {'orders': [...]}, not a bare list.
+        orders = result.get('orders') or []
         if self.fulfilled_by == 'odoo':
-            for order_data in result:
+            for order_data in orders:
                 order_data['fulfillments'] = []
-        _logger.info('Fetched %d orders' % len(result))
+        _logger.info('Fetched %d orders', len(orders))
         return result
 
     def _fetch_order_from_ecommerce_by_order_ref(self, ecommerce_order_ref):
