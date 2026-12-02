@@ -693,12 +693,12 @@ class ECommerceAccount(models.Model):
                 line.write({
                     'last_sync_direction': 'ODOO_TO_SHOPIFY',
                     'last_sync_status': 'failed',
-                    'last_sync_error': error_message or 'Unknown Shopify error',
+                    'last_sync_error': error_message or 'Shopify did not confirm it was saved.',
                 })
                 _logger.error(
                     "Push metafield %s.%s for product %s (Shopify product %s) failed: %s",
                     line.namespace, line.key, template.name, shopify_product_id,
-                    error_message or 'Unknown Shopify error',
+                    error_message or 'Shopify did not confirm it was saved.',
                 )
         if result.get('errors'):
             self.log_xml(

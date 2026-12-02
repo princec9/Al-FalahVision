@@ -2406,16 +2406,13 @@ def push_product_metafields_to_shopify(account, shopify_product_id, metafield_li
     }
     result_map = {}
 
-    for start in range(0, len(line_inputs), METAFIELDS_SET_BATCH_LIMIT):
-        chunk = line_inputs[start:start + METAFIELDS_SET_BATCH_LIMIT]
-        mutation = _generate_metafields_set_mutation([input_data for _, input_data in chunk])
+    def _send_chunk(chunk):
+        """Send one `metafieldsSet` request for `chunk`, a list of (line, input_data).
 
-        # Log the FULL mutation for debugging (never log the access token).
-        _logger.info(
-            "PUSH API CALL — metafieldsSet batch %d–%d of %d for product %s (gid=%s)",
-            start + 1, min(start + METAFIELDS_SET_BATCH_LIMIT, len(line_inputs)),
-            len(line_inputs), shopify_product_id, owner_gid,
-        )
+        Records the metafields Shopify saved in `result_map` and returns Shopify's
+        userErrors as a list of (index in chunk or None, message, code).
+        """
+        mutation = _generate_metafields_set_mutation([input_data for _, input_data in chunk])
         for _, input_data in chunk:
             _logger.info(
                 "PUSH PAYLOAD — %s",
@@ -2438,23 +2435,14 @@ def push_product_metafields_to_shopify(account, shopify_product_id, metafield_li
         chunk_by_ns_key = {(line.namespace, line.key) for line, _ in chunk}
 
         # --- APPLICATION-LEVEL userErrors (per-metafield) ---
+        user_errors = []
         for user_error in metafields_set.get('userErrors') or []:
             index = _metafield_error_index(user_error)
-            if index is not None and index < len(chunk):
-                line, _input_data = chunk[index]
-                namespace, key = line.namespace, line.key
-            else:
-                namespace, key = '', ''
-            message = "%s: %s%s" % (
-                user_error.get('field') or 'metafields',
-                user_error.get('message'),
-                " [code=%s]" % user_error.get('code') if user_error.get('code') else '',
-            )
-            errors.append((namespace, key, message))
-            _logger.error(
-                "PUSH USER ERROR — product %s, namespace=%r, key=%r: %s",
-                shopify_product_id, namespace, key, message,
-            )
+            if index is not None and index >= len(chunk):
+                index = None
+            user_errors.append((
+                index, user_error.get('message') or "Unknown error", user_error.get('code'),
+            ))
 
         # --- VALIDATE RETURNED METAFIELDS (namespace/key must match requested) ---
         for node in metafields_set.get('metafields') or []:
@@ -2494,6 +2482,67 @@ def push_product_metafields_to_shopify(account, shopify_product_id, metafield_li
                         "of this push batch.",
                         shopify_product_id, returned_ns, returned_key, metafield_id,
                     )
+        return user_errors
+
+    def _record_user_errors(chunk, user_errors):
+        """Add the userErrors that name a metafield to `errors`; return their chunk indexes."""
+        failed = set()
+        for index, message, code in user_errors:
+            if index is None:
+                continue
+            line = chunk[index][0]
+            if code == 'INVALID_TYPE':
+                message += (
+                    " Change the type of this metafield's definition in Odoo to match, or use"
+                    " 'Fetch Product Metafield Definitions' on the Shopify account."
+                )
+            elif code:
+                message += " [%s]" % code
+            errors.append((line.namespace, line.key, message))
+            failed.add(index)
+            _logger.error(
+                "PUSH USER ERROR — product %s, namespace=%r, key=%r: %s",
+                shopify_product_id, line.namespace, line.key, message,
+            )
+        return failed
+
+    def _unsaved(chunk, failed):
+        return [
+            item for index, item in enumerate(chunk)
+            if index not in failed and (item[0].namespace, item[0].key) not in result_map
+        ]
+
+    for start in range(0, len(line_inputs), METAFIELDS_SET_BATCH_LIMIT):
+        chunk = line_inputs[start:start + METAFIELDS_SET_BATCH_LIMIT]
+        _logger.info(
+            "PUSH API CALL — metafieldsSet batch %d–%d of %d for product %s (gid=%s)",
+            start + 1, min(start + METAFIELDS_SET_BATCH_LIMIT, len(line_inputs)),
+            len(line_inputs), shopify_product_id, owner_gid,
+        )
+        user_errors = _send_chunk(chunk)
+        if not user_errors:
+            continue
+        failed = _record_user_errors(chunk, user_errors)
+        unsaved = _unsaved(chunk, failed)
+        general_errors = [message for index, message, _code in user_errors if index is None]
+        if unsaved and failed and not general_errors:
+            # metafieldsSet is all-or-nothing: one invalid metafield makes Shopify save
+            # none of the request. Send the valid ones again on their own so a single
+            # bad row doesn't block the rest.
+            _logger.info(
+                "PUSH RETRY — product %s: resending %d metafield(s) without the %d that failed.",
+                shopify_product_id, len(unsaved), len(failed),
+            )
+            retry_errors = _send_chunk(unsaved)
+            retry_failed = _record_user_errors(unsaved, retry_errors)
+            general_errors = [message for index, message, _code in retry_errors if index is None]
+            unsaved = _unsaved(unsaved, retry_failed)
+        if general_errors:
+            reason = "Shopify rejected the request: %s" % '; '.join(general_errors)
+        else:
+            reason = "Shopify did not confirm it was saved."
+        for line, _input_data in unsaved:
+            errors.append((line.namespace, line.key, "Not saved. %s" % reason))
 
     if errors:
         _logger.warning(

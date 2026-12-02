@@ -332,7 +332,7 @@ class ProductTemplate(models.Model):
                         line.write({
                             'last_sync_direction': 'ODOO_TO_SHOPIFY',
                             'last_sync_status': 'failed',
-                            'last_sync_error': error_message or 'Unknown Shopify error',
+                            'last_sync_error': error_message or 'Shopify did not confirm it was saved.',
                         })
                         errors += 1
             except Exception as e:

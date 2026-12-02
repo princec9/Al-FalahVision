@@ -222,6 +222,63 @@ class TestPushProductMetafields(TransactionCase):
         self.assertEqual(result['success'], {})
         self.assertTrue(len(result['errors']) > 0)
 
+    @patch('odoo.addons.ecommerce_shopify_upsync.utils_upsync.fetch_product_metafields_from_shopify')
+    @patch('odoo.addons.ecommerce_shopify_upsync.utils_upsync._call_shopify_graphql_admin_api')
+    def test_one_invalid_metafield_does_not_block_the_others(self, mock_api, mock_fetch):
+        """metafieldsSet saves nothing when one input is invalid: the valid ones are
+        resent alone, and only the invalid one is reported, with Shopify's message."""
+        mock_fetch.return_value = []
+        type_error = (
+            "Type 'number_integer' must be consistent with the definition's type: "
+            "'single_line_text_field'."
+        )
+        mock_api.side_effect = [
+            {'data': {'metafieldsSet': {
+                'metafields': [],
+                'userErrors': [{'field': ['metafields', '1', 'type'],
+                                'message': type_error, 'code': 'INVALID_TYPE'}],
+            }}},
+            {'data': {'metafieldsSet': {
+                'metafields': [{'id': 'gid://shopify/Metafield/77069927383296',
+                                'namespace': 'Test1', 'key': '123'}],
+                'userErrors': [],
+            }}},
+        ]
+
+        good = self._make_line('Test1', '123', 'Acetate')
+        bad = self._make_line('custom', 'brand', '1111', shopify_type='number_integer')
+        result = utils_upsync.push_product_metafields_to_shopify(
+            self.account, '999999', [good, bad],
+        )
+
+        self.assertEqual(mock_api.call_count, 2)
+        self.assertNotIn('custom', mock_api.call_args_list[1].args[2])
+        self.assertEqual(result['success'], {('Test1', '123'): '77069927383296'})
+        self.assertEqual(len(result['errors']), 1)
+        namespace, key, message = result['errors'][0]
+        self.assertEqual((namespace, key), ('custom', 'brand'))
+        self.assertIn(type_error, message)
+        self.assertNotIn("['metafields'", message)
+
+    @patch('odoo.addons.ecommerce_shopify_upsync.utils_upsync.fetch_product_metafields_from_shopify')
+    @patch('odoo.addons.ecommerce_shopify_upsync.utils_upsync._call_shopify_graphql_admin_api')
+    def test_unattributed_user_error_marks_every_metafield(self, mock_api, mock_fetch):
+        """A userError that names no metafield is reported on each one, not as 'unknown'."""
+        mock_fetch.return_value = []
+        mock_api.return_value = {'data': {'metafieldsSet': {
+            'metafields': [],
+            'userErrors': [{'field': None, 'message': 'Owner does not exist', 'code': 'INVALID'}],
+        }}}
+
+        lines = [self._make_line('custom', 'a', 'x'), self._make_line('custom', 'b', 'y')]
+        result = utils_upsync.push_product_metafields_to_shopify(self.account, '999999', lines)
+
+        self.assertEqual(mock_api.call_count, 1)
+        self.assertEqual({(ns, key) for ns, key, _msg in result['errors']},
+                         {('custom', 'a'), ('custom', 'b')})
+        for _ns, _key, message in result['errors']:
+            self.assertIn('Owner does not exist', message)
+
     # ------------------------------------------------------------------ #
     # TEST 7: GraphQL top-level errors                                    #
     # ------------------------------------------------------------------ #
