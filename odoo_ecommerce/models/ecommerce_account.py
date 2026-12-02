@@ -1423,6 +1423,7 @@ class ECommerceAccount(models.Model):
                     level='Info',
                 )
         else:  # The sales order already exists
+            self._backfill_order_line_properties(order, order_data)
             if self.fulfilled_by == 'ecommerce' and fulfillments:
                 location_id = self._get_order_location(order_data)
                 self._find_or_create_moves(order, location_id, fulfillments)
@@ -1471,6 +1472,43 @@ class ECommerceAccount(models.Model):
             # though the invoice could not be created. The next synchronization of this E-commerce
             # order will retry the invoice creation without creating a duplicate.
         return order
+
+    @api.model
+    def _format_line_properties(self, properties):
+        """Return the line item properties as "key: value" lines.
+
+        Keys starting with "_" are private by Shopify convention: apps set them for their
+        own use (e.g. `_has_gpo` from Globo Product Options) and checkout hides them from
+        the customer, so they are skipped here too.
+        """
+        return "\n".join(
+            f"{prop['key']}: {prop['value']}"
+            for prop in properties or []
+            if prop.get('key') and not prop['key'].startswith('_')
+            and prop.get('value') not in (None, '')
+        )
+
+    def _backfill_order_line_properties(self, order, order_data):
+        """Add line item properties to the lines of an already-imported order that lack them."""
+        lines_without_props = {
+            line.ecommerce_line_identifier: line
+            for line in order.order_line
+            if line.ecommerce_line_identifier and not line.shopify_line_properties
+        }
+        if not lines_without_props:
+            return
+        for line_data in order_data.get('order_lines') or []:
+            line = lines_without_props.get(str(line_data.get('id')))
+            if not line:
+                continue
+            props_text = self._format_line_properties(line_data.get('properties'))
+            if not props_text:
+                continue
+            vals = {'shopify_line_properties': props_text}
+            # The description is protected on locked orders (fulfilled by the e-commerce).
+            if not line.order_id.locked:
+                vals['name'] = f"{line.name}\n{props_text}"
+            line.write(vals)
 
     def _create_order_from_data(self, order_data):
         """ Create a new sales order based on the provided order data.
@@ -1579,12 +1617,11 @@ class ECommerceAccount(models.Model):
                 offer.matched_product_template_id.display_name + "\n" +
                 (line_data.get('description') or f"[{offer.sku}] {offer.name}")
             )  # description only after the newline ('\n') is visible in the UI.
-            properties = line_data.get('properties') or []
-            props_text = "\n".join(
-                f"{p['key']}: {p['value']}"
-                for p in properties
-                if p.get('key') and p.get('value') not in (None, '')
-            )
+            props_text = self._format_line_properties(line_data.get('properties'))
+            if props_text:
+                # Put the properties (e.g. lens power) in the description so they show on the
+                # order line, the printed order, the invoice and the delivery.
+                order_line_description += "\n" + props_text
             ecommerce_price_unit = float(line_data.get('price_unit') or 0.0)
             odoo_price_unit = float((subtotal / qty_ordered) if qty_ordered else 0)
             if currency.compare_amounts(ecommerce_price_unit, odoo_price_unit) != 0 and not currency.is_zero(ecommerce_price_unit):
